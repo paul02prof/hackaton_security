@@ -1,0 +1,182 @@
+"""Tests unitaires Gemini : thinkingConfig, repli 400/503, délai, annulation, clé de session."""
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import httpx
+from core import config, llm
+
+ok = lambda m: print("  OK ", m)
+
+TOOL = {
+    "name": "enregistrer_constat",
+    "description": "Enregistre le constat.",
+    "input_schema": {"type": "object", "properties": {"status": {"type": "string"}}, "required": ["status"]},
+}
+
+
+class FakeResp:
+    def __init__(self, status, payload=None, text=""):
+        self.status_code = status
+        self._payload = payload or {}
+        self.text = text
+
+    def json(self):
+        return self._payload
+
+
+SUCCESS = {
+    "candidates": [{"content": {"parts": [{"functionCall": {"name": "enregistrer_constat", "args": {"status": "ecart"}}}]}}],
+    "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 3},
+}
+
+
+class FakeClient:
+    handler = None
+    last_timeout = None
+    closed = False
+
+    def __init__(self, timeout=None):
+        FakeClient.last_timeout = timeout
+        FakeClient.closed = False
+
+    def post(self, url, params=None, json=None):
+        return FakeClient.handler(url, params=params, json=json, timeout=FakeClient.last_timeout)
+
+    def close(self):
+        FakeClient.closed = True
+
+
+def _run(handler, model="gemini-3.8-flash", cancel_event=None):
+    os.environ["GEMINI_API_KEY"] = "test-key-env"
+    config.set_runtime(api_key="", provider="gemini", demo=False)
+    original = httpx.Client
+    FakeClient.handler = handler
+    httpx.Client = FakeClient
+    try:
+        return llm._gemini_call("systeme", "utilisateur", TOOL, 500, model, cancel_event=cancel_event)
+    finally:
+        httpx.Client = original
+
+
+# Pas de plafond de lecture par défaut
+assert config.LLM_TIMEOUT_S is None
+seen = []
+
+def post_ok(url, params=None, json=None, timeout=None):
+    seen.append({"json": json, "timeout": timeout, "params": params})
+    return FakeResp(200, SUCCESS)
+
+out, usage = _run(post_ok)
+assert out["status"] == "ecart" and usage["input_tokens"] == 11
+gen = seen[0]["json"]["generationConfig"]
+assert gen["maxOutputTokens"] >= 4096
+assert gen["thinkingConfig"]["thinkingBudget"] == config.GEMINI_THINKING_BUDGET
+assert isinstance(seen[0]["timeout"], httpx.Timeout)
+assert seen[0]["timeout"].read is None
+ok("thinkingConfig transmis et aucun plafond de lecture par défaut")
+
+# HTTP 400 thinkingConfig : un seul nouvel essai
+calls = []
+
+def post_400(url, params=None, json=None, timeout=None):
+    calls.append({"generationConfig": dict(json["generationConfig"])})
+    if "thinkingConfig" in json["generationConfig"]:
+        return FakeResp(400, text="Invalid JSON payload: unknown field thinkingBudget")
+    return FakeResp(200, SUCCESS)
+
+out, _ = _run(post_400)
+assert out["status"] == "ecart" and len(calls) == 2
+assert "thinkingConfig" not in calls[1]["generationConfig"]
+ok("repli automatique si le modèle refuse thinkingConfig")
+
+# Clé de session utilisée sans variable d'environnement
+os.environ.pop("GEMINI_API_KEY", None)
+os.environ.pop("GOOGLE_API_KEY", None)
+config.set_runtime(provider="gemini", demo=False, api_key="cle-session-ui")
+assert config.api_key_for("gemini") == "cle-session-ui"
+assert config.provider_has_key("gemini")
+seen.clear()
+original = httpx.Client
+FakeClient.handler = post_ok
+httpx.Client = FakeClient
+try:
+    llm._gemini_call("systeme", "utilisateur", TOOL, 500, "gemini-2.5-flash")
+finally:
+    httpx.Client = original
+assert seen[0]["params"]["key"] == "cle-session-ui"
+config.set_runtime(api_key="")
+ok("clé API de session utilisée sans variable d'environnement")
+
+# Annulation : fermeture du client pendant un appel lent
+started = threading.Event()
+
+def post_slow(url, params=None, json=None, timeout=None):
+    started.set()
+    time.sleep(2.0)
+    if FakeClient.closed:
+        raise RuntimeError("client closed")
+    return FakeResp(200, SUCCESS)
+
+os.environ["GEMINI_API_KEY"] = "test-key-env"
+cancel = threading.Event()
+original = httpx.Client
+FakeClient.handler = post_slow
+httpx.Client = FakeClient
+err = {}
+
+def _worker():
+    try:
+        llm._gemini_call("systeme", "utilisateur", TOOL, 500, "gemini-2.5-flash", cancel_event=cancel)
+    except Exception as e:
+        err["e"] = e
+
+th = threading.Thread(target=_worker)
+th.start()
+assert started.wait(2)
+cancel.set()
+llm.request_cancel()
+th.join(3)
+httpx.Client = original
+assert not th.is_alive()
+assert isinstance(err.get("e"), llm.AuditCancelled)
+ok("cancel_event interrompt l'appel HTTP en cours")
+
+# Bascule 503 vers le modèle suivant
+config.set_runtime(provider="gemini", model="gemini-3.8-flash", demo=False, api_key="")
+os.environ["GEMINI_API_KEY"] = "test-key-env"
+urls = []
+
+def post_503_then_ok(url, params=None, json=None, timeout=None):
+    urls.append(url)
+    if "gemini-3.8-flash" in url:
+        return FakeResp(503, text="UNAVAILABLE high demand")
+    return FakeResp(200, SUCCESS)
+
+from core.journal import Journal
+journal = Journal()
+original = httpx.Client
+FakeClient.handler = post_503_then_ok
+httpx.Client = FakeClient
+# retries would sleep; reduce for the test
+old_retries, old_base = config.LLM_MAX_RETRIES, config.LLM_RETRY_BASE_S
+config.LLM_MAX_RETRIES = 1
+config.LLM_RETRY_BASE_S = 0.01
+try:
+    out, _ = llm.call_tool("systeme", "utilisateur", TOOL, journal=journal)
+finally:
+    httpx.Client = original
+    config.LLM_MAX_RETRIES = old_retries
+    config.LLM_RETRY_BASE_S = old_base
+assert out["status"] == "ecart"
+assert any("gemini-3.8-flash" in u for u in urls)
+assert any("gemini-2.5-flash-lite" in u or "gemini-2.5-flash" in u for u in urls)
+assert any("bascule automatique" in e["detail"] for e in journal.events)
+ok("HTTP 503 : bascule automatique vers le modèle Gemini suivant")
+
+print("\nTOUS LES TESTS GEMINI PASSENT")
