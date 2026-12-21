@@ -62,6 +62,7 @@ ss.setdefault("audit_running", False)
 ss.setdefault("audit_box", None)
 ss.setdefault("cancel_event", None)
 ss.setdefault("api_key_session", "")
+ss.setdefault("api_keys", {})
 
 ICON = {"critique": "🟥", "haute": "🟧", "moyenne": "🟨", "faible": "🟩", "à qualifier": "⬜", "aucun": "✅"}
 STATUS_ICON = {"conforme": "✅", "ecart": "❌", "information_manquante": "❓", "indetermine": "⚖️", "non_applicable": "➖", "rejete": "🚫"}
@@ -97,6 +98,14 @@ STEP_LABEL = {
 run = ss.run
 
 
+def _rerun_app():
+    """Relance toute l'application, y compris depuis un fragment Streamlit."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:
+        st.rerun()
+
+
 def reset_session():
     if ss.get("cancel_event") is not None:
         ss.cancel_event.set()
@@ -108,9 +117,15 @@ def reset_session():
     ss.audit_box = None
     ss.cancel_event = None
     ss.api_key_session = ""
-    if "api_key_input" in ss:
-        ss.api_key_input = ""
-    config.set_runtime(provider=None, model=None, demo=None, pii=True, api_key="")
+    ss.api_keys = {}
+    for key_name in list(ss.keys()):
+        if str(key_name).startswith("api_key_input"):
+            ss[key_name] = ""
+    if "custom_base_url" in ss:
+        ss.custom_base_url = ""
+    if "custom_model_name" in ss:
+        ss.custom_model_name = ""
+    config.set_runtime(provider=None, model=None, demo=None, pii=True, api_key="", base_url="")
 
 
 def _status_badge(status: str) -> str:
@@ -138,7 +153,7 @@ def render_reasoning(events: list[dict], expanded_live: bool = False):
         title = STEP_LABEL.get(key, last.get("title") or key)
         badge = last.get("status") or "ok"
         label = f"{title}  ·  {badge}  ·  {dur} ms  ·  {len(evs)} événement(s)"
-        with st.expander(label, expanded=expanded_live and key in ("evaluation", "correction", "recherche")):
+        with st.expander(label, expanded=expanded_live and key in ("outil", "evaluation", "correction", "recherche")):
             for e in evs:
                 st.markdown(
                     f"{_status_badge(e.get('status') or 'ok')} "
@@ -169,51 +184,88 @@ with st.sidebar:
 
     st.markdown("#### Moteur d'analyse")
     demo_default = config.detect_provider() == "demo" or not any(
-        config.provider_has_key(p) for p in ("anthropic", "openai", "gemini", "groq")
+        config.provider_has_key(p) for p in ("anthropic", "openai", "gemini", "groq", "xai", "openrouter")
     )
-    demo_mode = st.toggle("Mode Démo (sans clé API)", value=demo_default,
+    demo_mode = st.toggle("Mode Démo (sans clé API)", value=demo_default, key="demo_mode_toggle",
                           help="Exécute le vrai pipeline (contrôles, PII, citations, auto-correction) sans appeler d'API.")
-    provider_ids = ["anthropic", "openai", "gemini", "groq"]
+    provider_ids = ["anthropic", "openai", "gemini", "groq", "xai", "openrouter", "custom"]
     provider_labels = {k: config.PROVIDERS[k]["label"] for k in provider_ids}
+    base_url = ""
     if demo_mode:
         provider = "demo"
         model = "moteur-demo"
         st.success("Mode Démo actif : aucune donnée n'est envoyée à un fournisseur externe.")
     else:
-        provider = st.selectbox("Fournisseur", provider_ids, format_func=lambda k: provider_labels[k] + (
+        provider = st.selectbox("Fournisseur", provider_ids, key="provider_select", format_func=lambda k: provider_labels[k] + (
             "" if config.provider_has_key(k) else " — clé absente"))
-        models = list(config.PROVIDERS[provider]["models"])
-        default_model = config.current_model(provider)
-        # Si MODEL / OPENAI_MODEL / GEMINI_MODEL / GROQ_MODEL désigne un modèle hors liste, on l'ajoute et on le sélectionne.
-        if default_model and default_model not in models:
-            models = [default_model] + models
-        idx = models.index(default_model) if default_model in models else 0
-        model = st.selectbox("Modèle", models, index=idx)
         key_names = {
             "anthropic": "ANTHROPIC_API_KEY",
             "openai": "OPENAI_API_KEY",
             "gemini": "GEMINI_API_KEY",
             "groq": "GROQ_API_KEY",
+            "xai": "XAI_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY",
+            "custom": "CUSTOM_API_KEY",
         }
+        if provider == "custom":
+            base_url = st.text_input(
+                "URL de base (OpenAI-compatible)",
+                value=config.base_url_for("custom") or "http://localhost:11434/v1",
+                key="custom_base_url",
+                help="DeepSeek : https://api.deepseek.com/v1 · Mistral : https://api.mistral.ai/v1 · Ollama : http://localhost:11434/v1 · LM Studio : http://localhost:1234/v1",
+            )
+            model = st.text_input(
+                "Nom du modèle",
+                value=config.PROVIDERS["custom"]["default_model"] or "llama3.1",
+                key="custom_model_name",
+                help="Exemples : llama3.1, deepseek-chat, mistral-small-latest.",
+            )
+        else:
+            models = list(config.PROVIDERS[provider]["models"])
+            env_model = config.PROVIDERS[provider]["default_model"]
+            if env_model and env_model not in models:
+                models = [env_model] + models
+            idx = models.index(env_model) if env_model in models else 0
+            model = st.selectbox("Modèle", models, index=idx, key=f"model_select_{provider}") if models else env_model
+            if provider in {"xai", "openrouter"}:
+                custom_model = st.text_input(
+                    "Identifiant de modèle personnalisé (optionnel)",
+                    key=f"custom_model_{provider}",
+                    help="Laissez vide pour utiliser le modèle choisi ci-dessus.",
+                )
+                if (custom_model or "").strip():
+                    model = custom_model.strip()
+            base_url = config.base_url_for(provider) or ""
+        key_widget = f"api_key_input_{provider}"
+        key_label = (
+            "Clé API (optionnelle pour Ollama local)"
+            if provider == "custom"
+            else f"Clé API {provider_labels[provider]} ({key_names[provider]})"
+        )
         typed = st.text_input(
-            f"Clé API {provider_labels[provider]} ({key_names[provider]})",
+            key_label,
             type="password",
-            key="api_key_input",
+            key=key_widget,
             help="Conservée uniquement dans la mémoire de cette session. Jamais écrite sur disque.",
         )
         if st.button("Effacer la clé", width="stretch"):
-            ss.api_key_input = ""
+            ss[key_widget] = ""
+            ss.api_keys[provider] = ""
             ss.api_key_session = ""
             config.set_runtime(api_key="")
             st.rerun()
-        ss.api_key_session = typed or ""
-        if not (ss.api_key_session or config.provider_has_key(provider)):
+        ss.api_keys[provider] = typed or ""
+        ss.api_key_session = ss.api_keys.get(provider) or ""
+        if provider != "custom" and not (ss.api_key_session or config.provider_has_key(provider)):
             st.warning(f"Clé absente pour {provider_labels[provider]}. Saisissez-la ci-dessus ou activez le Mode Démo.")
-    pii_on = st.toggle("Pseudonymiser les données personnelles avant l'envoi au modèle", value=True,
+        if provider == "custom" and not (base_url or "").strip():
+            st.warning("Indiquez l'URL de base du serveur compatible OpenAI.")
+    pii_on = st.toggle("Pseudonymiser les données personnelles avant l'envoi au modèle", value=True, key="pii_toggle",
                        help="E-mails, téléphones camerounais, identifiants, cartes et noms détectables. Table en mémoire uniquement.")
     config.set_runtime(
         provider=provider, model=model, demo=demo_mode, pii=pii_on,
         api_key="" if demo_mode else (ss.api_key_session or ""),
+        base_url="" if demo_mode or provider != "custom" else (base_url or ""),
     )
 
     st.caption(f"Fournisseur : `{provider}` · modèle `{model}` · prompts {config.PROMPT_VERSION}")
@@ -287,32 +339,68 @@ with tab_import:
 
     if ss.audit_running and ss.audit_box is not None:
         box = ss.audit_box
-        st.info("Audit en cours. Vous pouvez l'arrêter à tout moment.")
-        if st.button("⏹ Arrêter la réflexion", type="primary"):
-            if ss.cancel_event is not None:
-                ss.cancel_event.set()
-            from core import llm as llm_mod
-            llm_mod.request_cancel()
-        st.markdown("##### Raisonnement de l'agent en temps réel")
-        render_reasoning(list(box.get("events") or [])[-16:], expanded_live=True)
-        if not box.get("done"):
-            time.sleep(0.4)
-            st.rerun()
-        ss.audit_running = False
-        new = box.get("run")
-        if new is None:
-            st.error(box.get("error") or "Audit interrompu.")
+        # Traiter la fin AVANT le fragment : sinon un rerun d'application relancerait le fragment
+        # alors que done est déjà vrai, sans jamais quitter l'état « Audit en cours ».
+        if box.get("done"):
+            ss.audit_running = False
+            new = box.get("run")
+            if new is None:
+                ss.live_events = list(box.get("events") or [])
+                st.error(box.get("error") or "Audit interrompu.")
+            else:
+                ss.run = new
+                ss.live_events = new.journal.to_list()
+                if new.stop_reason == "arrete_utilisateur":
+                    ss.flash = "Audit arrêté par l'utilisateur. Les étapes déjà journalisées sont conservées."
+                elif not new.stop_reason:
+                    ss.uploader_key += 1
+                    ss.flash = "Audit terminé. Le fichier a été retiré du sélecteur : le texte n'est plus conservé. Rapport à l'état BROUILLON : passez à l'onglet « Constats & validation »."
+                st.rerun()
         else:
-            ss.run = new
-            ss.live_events = new.journal.to_list()
-            if new.stop_reason == "arrete_utilisateur":
-                ss.flash = "Audit arrêté par l'utilisateur. Les étapes déjà journalisées sont conservées."
-            elif not new.stop_reason:
-                ss.uploader_key += 1
-                ss.flash = "Audit terminé. Le fichier a été retiré du sélecteur : le texte n'est plus conservé. Rapport à l'état BROUILLON : passez à l'onglet « Constats & validation »."
-            st.rerun()
+            st.info("Audit en cours. Vous pouvez l'arrêter à tout moment.")
+            # Le bouton reste hors du fragment : un clic provoque un rerun immédiat, sans attendre la fin de l'appel.
+            if st.button("⏹ Arrêter la réflexion", type="primary"):
+                if ss.cancel_event is not None:
+                    ss.cancel_event.set()
+                from core import llm as llm_mod
+                llm_mod.request_cancel(ss.cancel_event)
+                st.warning("Arrêt demandé. L'appel en cours est interrompu.")
+
+            @st.fragment(run_every=0.5)
+            def _poll_audit():
+                current = ss.audit_box or {}
+                live_placeholder = st.empty()
+                with live_placeholder.container():
+                    st.markdown("##### Raisonnement de l'agent en temps réel")
+                    events = list(current.get("events") or [])
+                    uniq, seen = [], set()
+                    for ev in events:
+                        key = ev.get("n")
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        uniq.append(ev)
+                    render_reasoning(uniq[-16:], expanded_live=True)
+                    started = current.get("started_at") or time.time()
+                    elapsed = max(0.0, time.time() - started)
+                    active_provider = current.get("provider") or "?"
+                    active_model = current.get("model") or "?"
+                    st.caption(
+                        f"⏱ En cours depuis {elapsed:.0f} s — {len(uniq)} étape(s) journalisée(s)… "
+                        f"Moteur : {active_provider} ({active_model})"
+                    )
+                    if uniq:
+                        st.caption(uniq[-1].get("detail") or "")
+                if current.get("done"):
+                    _rerun_app()
+
+            _poll_audit()
 
     if st.button("▶ Lancer l'audit", type="primary", disabled=not can_run):
+        if ss.cancel_event is not None:
+            ss.cancel_event.set()
+            from core import llm as llm_mod
+            llm_mod.request_cancel(ss.cancel_event)
         # Automatique : ne jamais imposer le type du manifeste. Le type n'est forcé que si l'utilisateur le choisit.
         forced = None if type_choice == "Automatique" else type_choice.split(" — ")[0]
         if up is not None:
@@ -322,19 +410,29 @@ with tab_import:
             fpath = dataset_root / rel
             fname, payload = Path(rel).name, fpath.read_bytes()
         cancel = threading.Event()
-        box = {"events": [], "run": None, "error": None, "done": False}
+        box = {
+            "events": [], "run": None, "error": None, "done": False,
+            "started_at": time.time(),
+            "provider": provider, "model": model,
+        }
         runtime = config.get_runtime()
+        events_lock = threading.Lock()
 
         def _worker():
+            # Le thread ne touche jamais st.session_state : uniquement le dict partagé `box`.
             try:
-                config.set_runtime(**runtime)
+                config.bind_thread_runtime(runtime)
+                def _on_event(ev):
+                    with events_lock:
+                        box["events"].append(ev)
                 box["run"] = pipeline.run_audit(
                     fname, payload, accept_suspect=accept_suspect, forced_type=forced,
-                    on_event=lambda ev: box["events"].append(ev), pii_enabled=pii_on, cancel_event=cancel,
+                    on_event=_on_event, pii_enabled=pii_on, cancel_event=cancel,
                 )
             except Exception as e:
                 box["error"] = str(e)
             finally:
+                config.unbind_thread_runtime()
                 box["done"] = True
 
         ss.live_events = []
@@ -350,7 +448,11 @@ with tab_import:
             for e in (run.upload or {}).get("errors", []):
                 st.write(f"• {e}")
             if run.security.get("error"):
-                st.code(run.security["error"])
+                err = str(run.security["error"])
+                st.error(err.split(" Détail : ")[0])
+                if " Détail : " in err or len(err) > 180:
+                    with st.expander("Détail technique"):
+                        st.code(err)
         st.markdown("#### Vérification de l'upload")
         u = run.upload or {}
         st.write(f"**{u.get('filename')}** · {u.get('size', 0):,} octets · type détecté : {u.get('kind')} · SHA-256 `{(u.get('sha256') or '')[:16]}…`")
@@ -374,7 +476,7 @@ with tab_import:
                 st.warning("Pseudonymisation désactivée pour cet audit.")
         if run.doctype:
             st.markdown("#### Type de document identifié")
-            st.write(f"**{doctype.TYPES[run.doctype['type']]}** — confiance {run.doctype['confidence']:.0%} ({run.doctype['method']}). {run.doctype['rationale']}")
+            st.write(f"**{doctype.TYPES.get(run.doctype.get('type'), run.doctype.get('type') or 'inconnu')}** — confiance {float(run.doctype.get('confidence') or 0):.0%} ({run.doctype.get('method') or '?'}). {run.doctype.get('rationale') or ''}")
         st.caption(f"Moteur : {getattr(run, 'provider', '?')} · {getattr(run, 'model', '?')}"
                    + (" · Mode Démo" if getattr(run, "demo", False) else ""))
 
@@ -382,9 +484,18 @@ with tab_import:
 with tab_reason:
     st.subheader("Raisonnement de l'agent en temps réel")
     st.caption("Chaque étape, outil, recherche dans la loi, réessai et auto-correction est journalisé avec horodatage, acteur et durée.")
-    run = ss.run
-    events = (run.journal.to_list() if run else ss.live_events) or []
-    render_reasoning(events, expanded_live=False)
+    if ss.audit_running and ss.audit_box is not None:
+        @st.fragment(run_every=0.5)
+        def _live_reason_tab():
+            current = ss.audit_box or {}
+            render_reasoning(list(current.get("events") or []), expanded_live=True)
+            if current.get("done"):
+                _rerun_app()
+        _live_reason_tab()
+    else:
+        run = ss.run
+        events = (run.journal.to_list() if run else None) or ss.live_events or list((ss.audit_box or {}).get("events") or [])
+        render_reasoning(events, expanded_live=False)
 
 # --------------------------------------------------------------------------- 3. constats
 with tab_find:
@@ -407,7 +518,7 @@ with tab_find:
         st_filter = f2.multiselect("Statut", [config.STATUS_LABEL[s] for s in config.STATUSES], default=[config.STATUS_LABEL[s] for s in config.STATUSES])
         only_todo = f3.checkbox("Seulement à traiter")
         order = {k: i for i, k in enumerate(["critique", "haute", "moyenne", "faible", "à qualifier", "aucun"])}
-        rows = sorted(run.findings, key=lambda f: (order[final_view(f)["niveau"]], f["criterion_id"]))
+        rows = sorted(run.findings, key=lambda f: (order.get(final_view(f)["niveau"], 9), f["criterion_id"]))
         for f in rows:
             v = final_view(f)
             if v["niveau"] not in lv_filter or config.STATUS_LABEL.get(v["status"], v["status"]) not in st_filter + [config.STATUS_LABEL["rejete"]]:
@@ -418,7 +529,7 @@ with tab_find:
             h = f["human"]
             badge = "✋" if is_todo else ("👤" if h["decision"] else "")
             extra = " · auto-corrigé" if f.get("self_corrected") else ""
-            title = f"{ICON[v['niveau']]} {f['criterion_id']} · {f['label']} — {STATUS_ICON.get(v['status'], '')} {config.STATUS_LABEL[v['status']]} · gravité {v['niveau']} {badge}{extra}"
+            title = f"{ICON.get(v['niveau'], '⬜')} {f['criterion_id']} · {f['label']} — {STATUS_ICON.get(v['status'], '')} {config.STATUS_LABEL.get(v['status'], v['status'])} · gravité {v['niveau']} {badge}{extra}"
             with st.expander(title, expanded=False):
                 st.caption(("Bonne pratique (non contraignant)" if f["nature"] == "bonne_pratique" else "Exigence légale") +
                            f" · articles fournis à l'agent : {', '.join(f['articles_provided'])}")
@@ -434,8 +545,8 @@ with tab_find:
                 if f["law_citations"]:
                     st.markdown("**Source(s) légale(s) vérifiée(s) par le code**")
                     for c in f["law_citations"]:
-                        a = lawindex.get(c["article"])
-                        st.markdown(f"> **Art. {c['article']}** — {a['theme']} · *{a['titre']}*  \n> {c['quote']}")
+                        a = lawindex.get(c["article"]) or {}
+                        st.markdown(f"> **Art. {c['article']}** — {a.get('theme') or ''} · *{a.get('titre') or ''}*  \n> {c['quote']}")
                 if f["sanctions"]:
                     st.caption("Exposition aux sanctions : " + ", ".join(f"art. {s}" for s in f["sanctions"]))
                 for w in f["verification_issues"]:
@@ -444,7 +555,7 @@ with tab_find:
                     st.caption(f"Boucle d'auto-correction : {f['correction_attempts']} tentative(s)"
                                + (" · réussie" if f.get("self_corrected") else " · repli éventuel en indéterminé"))
                 if f.get("status_proposed_by_model") and f["status_proposed_by_model"] != f["status"]:
-                    st.caption(f"Le modèle proposait « {config.STATUS_LABEL[f['status_proposed_by_model']]} » ; statut retenu : « {config.STATUS_LABEL[f['status']]} ».")
+                    st.caption(f"Le modèle proposait « {config.STATUS_LABEL.get(f['status_proposed_by_model'], f['status_proposed_by_model'])} » ; statut retenu : « {config.STATUS_LABEL.get(f['status'], f['status'])} ».")
                 if f.get("correction"):
                     st.markdown("**Aperçu avant / après de la correction proposée**")
                     before = (f["doc_quotes"][0] if f.get("doc_quotes") else "*(aucun passage actuel — information manquante dans le document)*")

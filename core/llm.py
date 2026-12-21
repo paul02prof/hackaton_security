@@ -7,7 +7,9 @@ Un événement d'annulation permet d'interrompre un appel HTTP en cours.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -17,6 +19,20 @@ from . import config
 _clients: dict[str, Any] = {}
 _http_lock = threading.Lock()
 _active_http = None
+_remembered_gemini = threading.local()
+
+
+def begin_audit():
+    """Oublie le modèle Gemini de l'audit précédent, pour ce thread seulement."""
+    _remembered_gemini.model = None
+
+
+def remembered_gemini_model() -> str | None:
+    return getattr(_remembered_gemini, "model", None)
+
+
+def _remember_gemini_model(model: str | None):
+    _remembered_gemini.model = model
 
 
 class LLMError(RuntimeError):
@@ -31,10 +47,201 @@ def reset_clients():
     _clients.clear()
 
 
-def request_cancel():
-    """Ferme le client HTTP actif pour interrompre un appel Gemini en cours."""
+def _cache_key(provider: str, api_key: str, base_url: str | None = None) -> str:
+    digest = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()
+    return f"{provider}:{digest}:{base_url or ''}:{config.LLM_TIMEOUT_S}"
+
+
+def friendly_error(provider: str, status: int | None, body: str) -> str:
+    """Message court en français ; le détail technique reste disponible séparément."""
+    detail = ""
+    try:
+        data = json.loads(body) if body and body.strip().startswith("{") else {}
+        err = data.get("error") if isinstance(data, dict) else None
+        if isinstance(err, dict):
+            detail = str(err.get("message") or err.get("status") or "")
+            extra = _gemini_details_summary(err.get("details"))
+            if extra and "request contains an invalid argument" in detail.lower():
+                detail = f"{detail} {extra}"
+        elif isinstance(err, str):
+            detail = err
+    except json.JSONDecodeError:
+        detail = ""
+    labels = {
+        400: "La requête a été refusée par le fournisseur (schéma ou paramètre non accepté).",
+        401: "Clé API refusée. Vérifiez la clé saisie dans la barre latérale.",
+        403: "Accès refusé par le fournisseur. Vérifiez les droits de la clé.",
+        404: "Modèle introuvable ou retiré. Choisissez un autre modèle dans la liste.",
+        429: "Quota ou limite de débit atteint. Réessayez dans un instant.",
+        500: "Le fournisseur a rencontré une erreur interne. Réessayez dans un instant.",
+        502: "Le fournisseur est injoignable (passerelle). Réessayez dans un instant.",
+        503: "Le fournisseur est temporairement indisponible (forte demande).",
+        504: "Le fournisseur n'a pas répondu à temps. Réessayez dans un instant.",
+    }
+    if not status:
+        base = "Connexion au fournisseur impossible. Vérifiez le réseau puis relancez l'audit."
+    else:
+        base = labels.get(status, f"Erreur du fournisseur {provider}.")
+    prefix = f"HTTP {status} — " if status else ""
+    if detail:
+        return f"{prefix}{base} Détail : {detail[:400]}"
+    if not status and body:
+        return f"{base} Détail : {str(body)[:400]}"
+    return prefix + base
+
+
+def _gemini_details_summary(details) -> str:
+    """Résumé court de error.details pour un 400 Gemini au message générique."""
+    if not details:
+        return ""
+    items = details if isinstance(details, list) else [details]
+    bits = []
+    for item in items:
+        if isinstance(item, dict):
+            violations = item.get("fieldViolations") or item.get("field_violations") or []
+            if violations:
+                for viol in violations:
+                    if isinstance(viol, dict):
+                        field = str(viol.get("field") or "").strip()
+                        desc = str(viol.get("description") or "").strip()
+                        bits.append(": ".join(x for x in (field, desc) if x))
+                    else:
+                        bits.append(str(viol))
+            else:
+                bits.append(json.dumps(item, ensure_ascii=False))
+        else:
+            bits.append(str(item))
+    return " | ".join(b for b in bits if b)[:240]
+
+
+def _api_key_rejected(text: str) -> bool:
+    return "api key" in (text or "").lower()
+
+
+_SCHEMA_DROP = {
+    "additionalProperties", "default", "minItems", "maxItems", "minimum", "maximum",
+    "$schema", "examples", "exclusiveMinimum", "exclusiveMaximum", "patternProperties",
+}
+
+
+def sanitize_gemini_schema(schema):
+    """Retire les clés JSON Schema refusées par Gemini, y compris les types union."""
+    if isinstance(schema, list):
+        return [sanitize_gemini_schema(x) for x in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for k, v in schema.items():
+        if k in _SCHEMA_DROP:
+            continue
+        if k == "type" and isinstance(v, list):
+            non_null = [t for t in v if t != "null"]
+            out[k] = non_null[0] if non_null else "string"
+            continue
+        out[k] = sanitize_gemini_schema(v)
+    return out
+
+
+def parse_json_payload(text: str):
+    """Lit un JSON éventuellement entouré de balises Markdown."""
+    raw = (text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    return json.loads(raw)
+
+
+def as_str_list(value) -> list[str]:
+    """Ramène une citation ou une liste éventuellement mal typée à une liste de chaînes."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                out.append(item)
+            elif isinstance(item, (int, float)):
+                out.append(str(item))
+        return out
+    return []
+
+
+def coerce_status(value) -> str:
+    status = str(value or "").strip()
+    return status if status in config.STATUSES else "indetermine"
+
+
+def coerce_tool_output(out, tool_name: str = ""):
+    """Déballe une sortie d'outil : liste, enveloppe {nom_outil: {...}}, ou objet."""
+    if isinstance(out, str):
+        try:
+            out = parse_json_payload(out)
+        except json.JSONDecodeError as e:
+            raise LLMError("La réponse structurée du modèle est incomplète ou tronquée. Relancez l'audit.") from e
+    if isinstance(out, list):
+        dicts = [x for x in out if isinstance(x, dict)]
+        if tool_name == "enregistrer_constats_lot":
+            return {"constats": dicts}
+        if len(dicts) == 1:
+            out = dicts[0]
+        else:
+            raise LLMError("Le modèle a renvoyé une liste au lieu d'un objet structuré.")
+    if not isinstance(out, dict):
+        raise LLMError("Le modèle n'a pas renvoyé de sortie structurée.")
+    if tool_name and isinstance(out.get(tool_name), dict):
+        inner = out[tool_name]
+        if len(out) == 1 or not any(k in out for k in ("type", "status", "statut", "constats", "finalites")):
+            out = inner
+    elif tool_name and isinstance(out.get(tool_name), list) and tool_name == "enregistrer_constats_lot":
+        out = {"constats": [x for x in out[tool_name] if isinstance(x, dict)]}
+    elif len(out) == 1:
+        only_key, only_val = next(iter(out.items()))
+        if isinstance(only_val, dict) and only_key in {
+            "classer_document", "enregistrer_extraction", "enregistrer_constat", "enregistrer_constats_lot", "result", "output",
+        }:
+            out = only_val
+        elif isinstance(only_val, list) and tool_name == "enregistrer_constats_lot":
+            out = {"constats": [x for x in only_val if isinstance(x, dict)]}
+    if tool_name == "enregistrer_constats_lot" and not isinstance(out.get("constats"), list):
+        if isinstance(out.get("constats"), dict):
+            items = []
+            for cid, item in out["constats"].items():
+                if isinstance(item, dict):
+                    row = dict(item)
+                    row.setdefault("criterion_id", cid)
+                    items.append(row)
+            out = {"constats": items}
+        else:
+            out = {"constats": []}
+    return out
+
+
+def gemini_block_reason(data: dict) -> str | None:
+    """Message français si Gemini a bloqué ou tronqué la réponse."""
+    feedback = data.get("promptFeedback") or {}
+    block = str(feedback.get("blockReason") or "").upper()
+    reasons = [str(c.get("finishReason") or "").upper() for c in (data.get("candidates") or []) if isinstance(c, dict)]
+    if block in {"SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "OTHER"} or "SAFETY" in reasons:
+        return "Gemini a bloqué la réponse pour motif de sécurité. Reformulez ou relancez l'audit."
+    if "MAX_TOKENS" in reasons:
+        return "La réponse Gemini a été tronquée (limite de jetons). Relancez l'audit ou réduisez le lot."
+    if "RECITATION" in reasons:
+        return "Gemini a interrompu la réponse (récitation). Relancez l'audit."
+    return None
+
+
+_http_by_event: dict[int, Any] = {}
+
+
+def request_cancel(cancel_event=None):
+    """Ferme le client HTTP de cet audit uniquement, pour ne pas couper un audit suivant."""
     with _http_lock:
-        client = _active_http
+        if cancel_event is None:
+            client = _active_http
+        else:
+            client = _http_by_event.get(id(cancel_event))
     if client is not None:
         try:
             client.close()
@@ -44,7 +251,7 @@ def request_cancel():
 
 def _check_cancel(cancel_event):
     if cancel_event is not None and cancel_event.is_set():
-        request_cancel()
+        request_cancel(cancel_event)
         raise AuditCancelled("Audit arrêté par l'utilisateur")
 
 
@@ -68,12 +275,15 @@ def _is_transient(exc: Exception) -> bool:
 
 def _is_unavailable(exc: Exception) -> bool:
     msg = str(exc).lower()
-    return any(c in msg for c in ("503", "429", "unavailable", "overloaded", "high demand", "resource_exhausted"))
+    return any(c in msg for c in (
+        "503", "429", "404", "unavailable", "overloaded", "high demand", "resource_exhausted",
+        "not found", "is not found", "update your code",
+    ))
 
 
-def _with_retry(fn, *, journal=None, label: str = "appel_modele", cancel_event=None):
+def _with_retry(fn, *, journal=None, label: str = "appel_modele", cancel_event=None, attempts: int | None = None):
     """Réessaie les erreurs transitoires avec un backoff exponentiel."""
-    attempts = max(1, config.LLM_MAX_RETRIES)
+    attempts = max(1, attempts if attempts is not None else config.LLM_MAX_RETRIES)
     last = None
     for i in range(attempts):
         _check_cancel(cancel_event)
@@ -85,6 +295,7 @@ def _with_retry(fn, *, journal=None, label: str = "appel_modele", cancel_event=N
         except Exception as e:
             last = e
             if cancel_event is not None and cancel_event.is_set():
+                request_cancel(cancel_event)
                 raise AuditCancelled("Audit arrêté par l'utilisateur") from e
             transient = _is_transient(e)
             if journal is not None:
@@ -108,9 +319,10 @@ def _with_retry(fn, *, journal=None, label: str = "appel_modele", cancel_event=N
     raise LLMError(f"Échec de l'appel au modèle après {attempts} tentative(s) : {last}") from last
 
 
-def _anthropic_call(system: str, user: str, tool: dict, max_tokens: int, model: str):
+def _anthropic_call(system: str, user: str, tool: dict, max_tokens: int, model: str, cancel_event=None):
+    _check_cancel(cancel_event)
     key = config.api_key_for("anthropic")
-    cache_key = f"anthropic:{key[:6]}:{config.LLM_TIMEOUT_S}"
+    cache_key = _cache_key("anthropic", key)
     if cache_key not in _clients:
         from anthropic import Anthropic
         _clients[cache_key] = Anthropic(api_key=key or None, timeout=_client_timeout())
@@ -122,28 +334,39 @@ def _anthropic_call(system: str, user: str, tool: dict, max_tokens: int, model: 
         tool_choice={"type": "tool", "name": tool["name"]},
         messages=[{"role": "user", "content": user}],
     )
+    _check_cancel(cancel_event)
     usage = {"input_tokens": resp.usage.input_tokens, "output_tokens": resp.usage.output_tokens}
+    if getattr(resp, "stop_reason", None) == "max_tokens":
+        raise LLMError("La réponse Anthropic a été tronquée (limite de jetons). Relancez l'audit.")
     for block in resp.content:
         if block.type == "tool_use":
             return block.input, usage
     raise LLMError("Le modèle Anthropic n'a pas renvoyé de sortie structurée.")
 
 
-def _openai_compatible_call(system: str, user: str, tool: dict, max_tokens: int, model: str, *, groq: bool = False):
-    import os
-    provider = "groq" if groq else "openai"
+def _tool_choice_rejected(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    msg = str(exc).lower()
+    if status not in (400, 422) and "400" not in msg and "422" not in msg:
+        return False
+    return any(tok in msg for tok in ("tool_choice", "tools", "tool", "function", "unsupported", "invalid"))
+
+
+def _openai_compatible_call(system: str, user: str, tool: dict, max_tokens: int, model: str, *, provider: str = "openai", groq: bool = False, cancel_event=None):
+    _check_cancel(cancel_event)
+    if groq:
+        provider = "groq"
     key = config.api_key_for(provider)
-    cache_key = f"{provider}:{key[:6]}:{config.LLM_TIMEOUT_S}"
+    if provider == "custom" and not key:
+        key = "local"
+    base_url = config.base_url_for(provider)
+    cache_key = _cache_key(provider, key, base_url)
     if cache_key not in _clients:
         from openai import OpenAI
-        if groq:
-            _clients[cache_key] = OpenAI(
-                api_key=key or os.getenv("GROQ_API_KEY"),
-                base_url="https://api.groq.com/openai/v1",
-                timeout=_client_timeout(),
-            )
-        else:
-            _clients[cache_key] = OpenAI(api_key=key or None, timeout=_client_timeout())
+        kwargs = {"api_key": key or None, "timeout": _client_timeout()}
+        if base_url:
+            kwargs["base_url"] = base_url
+        _clients[cache_key] = OpenAI(**kwargs)
     client = _clients[cache_key]
     fn = {
         "type": "function",
@@ -153,26 +376,50 @@ def _openai_compatible_call(system: str, user: str, tool: dict, max_tokens: int,
             "parameters": tool["input_schema"],
         },
     }
-    resp = client.chat.completions.create(
-        model=model,
-        max_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        tools=[fn],
-        tool_choice={"type": "function", "function": {"name": tool["name"]}},
-    )
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            max_tokens=max_tokens,
+            messages=messages,
+            tools=[fn],
+            tool_choice={"type": "function", "function": {"name": tool["name"]}},
+        )
+    except Exception as e:
+        if not _tool_choice_rejected(e):
+            raise
+        schema_txt = json.dumps(tool.get("input_schema") or {}, ensure_ascii=False)
+        fallback_user = (
+            user
+            + "\n\nRéponds uniquement par un objet JSON strictement conforme à ce schéma, sans texte autour : "
+            + schema_txt
+        )
+        resp = client.chat.completions.create(
+            model=model,
+            max_tokens=max_tokens,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": fallback_user}],
+            response_format={"type": "json_object"},
+        )
+    _check_cancel(cancel_event)
     usage_raw = resp.usage
     usage = {
         "input_tokens": getattr(usage_raw, "prompt_tokens", 0) or 0,
         "output_tokens": getattr(usage_raw, "completion_tokens", 0) or 0,
     }
+    finish = getattr(resp.choices[0], "finish_reason", None) if resp.choices else None
+    if finish == "length":
+        raise LLMError("La réponse du modèle a été tronquée (limite de jetons). Relancez l'audit.")
     choice = resp.choices[0].message
     if choice.tool_calls:
         raw = choice.tool_calls[0].function.arguments
-        data = json.loads(raw) if isinstance(raw, str) else raw
+        try:
+            data = parse_json_payload(raw) if isinstance(raw, str) else raw
+        except json.JSONDecodeError as e:
+            raise LLMError("La réponse structurée du modèle est incomplète ou tronquée. Relancez l'audit.") from e
         return data, usage
     if choice.content:
         try:
-            return json.loads(choice.content), usage
+            return parse_json_payload(choice.content), usage
         except json.JSONDecodeError:
             pass
     raise LLMError("Le modèle n'a pas renvoyé de sortie structurée.")
@@ -187,6 +434,8 @@ def _gemini_post(url: str, api_key: str, payload: dict, cancel_event=None):
     client = httpx.Client(timeout=_httpx_timeout())
     with _http_lock:
         _active_http = client
+        if cancel_event is not None:
+            _http_by_event[id(cancel_event)] = client
     stop = threading.Event()
 
     def _watch():
@@ -213,6 +462,8 @@ def _gemini_post(url: str, api_key: str, payload: dict, cancel_event=None):
         with _http_lock:
             if _active_http is client:
                 _active_http = None
+            if cancel_event is not None and _http_by_event.get(id(cancel_event)) is client:
+                _http_by_event.pop(id(cancel_event), None)
         try:
             client.close()
         except Exception:
@@ -224,7 +475,7 @@ def _gemini_call(system: str, user: str, tool: dict, max_tokens: int, model: str
     if not api_key:
         raise LLMError("GEMINI_API_KEY (ou GOOGLE_API_KEY) absente.")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    schema = tool["input_schema"]
+    schema = sanitize_gemini_schema(tool["input_schema"])
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -240,30 +491,61 @@ def _gemini_call(system: str, user: str, tool: dict, max_tokens: int, model: str
     if use_thinking:
         payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": config.GEMINI_THINKING_BUDGET}
     r = _gemini_post(url, api_key, payload, cancel_event=cancel_event)
-    if r.status_code == 400 and use_thinking and ("thinkingConfig" in r.text or "thinkingBudget" in r.text):
+    # gemini-3.5-flash-lite renvoie un 400 générique, sans citer thinkingConfig.
+    if r.status_code == 400 and "thinkingConfig" in payload["generationConfig"] and not _api_key_rejected(r.text):
         payload["generationConfig"].pop("thinkingConfig", None)
         r = _gemini_post(url, api_key, payload, cancel_event=cancel_event)
+    if r.status_code == 400 and not _api_key_rejected(r.text):
+        payload.pop("tools", None)
+        payload.pop("toolConfig", None)
+        payload["generationConfig"]["responseMimeType"] = "application/json"
+        schema_txt = json.dumps(schema, ensure_ascii=False)
+        payload["contents"][0]["parts"][0]["text"] = (
+            user
+            + "\n\nRéponds uniquement par un objet JSON strictement conforme à ce schéma, sans texte autour : "
+            + schema_txt
+        )
+        r = _gemini_post(url, api_key, payload, cancel_event=cancel_event)
     if r.status_code >= 400:
-        raise LLMError(f"Gemini HTTP {r.status_code} : {r.text[:300]}")
+        raise LLMError(friendly_error("gemini", r.status_code, r.text))
     data = r.json()
     usage_meta = data.get("usageMetadata") or {}
     usage = {
         "input_tokens": usage_meta.get("promptTokenCount", 0),
         "output_tokens": usage_meta.get("candidatesTokenCount", 0),
     }
+    parsed = None
     for cand in data.get("candidates") or []:
+        if not isinstance(cand, dict):
+            continue
         for part in (cand.get("content") or {}).get("parts") or []:
+            if not isinstance(part, dict):
+                continue
             fc = part.get("functionCall")
             if fc and fc.get("name") == tool["name"]:
                 args = fc.get("args") or {}
                 if isinstance(args, str):
-                    args = json.loads(args)
-                return args, usage
+                    try:
+                        args = parse_json_payload(args)
+                    except json.JSONDecodeError as e:
+                        raise LLMError("La réponse structurée de Gemini est incomplète ou tronquée. Relancez l'audit.") from e
+                parsed = args
+                break
+            if part.get("thought"):
+                continue
             if part.get("text"):
                 try:
-                    return json.loads(part["text"]), usage
+                    parsed = parse_json_payload(part["text"])
+                    break
                 except json.JSONDecodeError:
                     continue
+        if parsed is not None:
+            break
+    if parsed is not None:
+        return parsed, usage
+    blocked = gemini_block_reason(data if isinstance(data, dict) else {})
+    if blocked:
+        raise LLMError(blocked)
     raise LLMError("Gemini n'a pas renvoyé de sortie structurée.")
 
 
@@ -279,10 +561,23 @@ def call_tool(system: str, user: str, tool: dict, max_tokens: int = 4000, journa
     """Retourne (sortie_structurée, usage{input_tokens, output_tokens})."""
     _check_cancel(cancel_event)
     provider = config.detect_provider()
-    model = config.current_model(provider)
+    remembered = remembered_gemini_model()
+    model = remembered if provider == "gemini" and remembered else config.current_model(provider)
+
+    def _journal_in_flight():
+        if journal is None:
+            return
+        journal.add(
+            "outil",
+            f"Appel en cours vers {provider} ({model}) pour {tool['name']}…",
+            kind="outil",
+            title="Appel en cours",
+            resources={"fournisseur": provider, "modele": model, "outil": tool["name"], "en_cours": True},
+        )
 
     if provider == "demo":
         from . import demo
+        _journal_in_flight()
         t0 = time.time()
         out, usage = demo.call_tool(system, user, tool, max_tokens=max_tokens)
         if journal is not None:
@@ -294,7 +589,7 @@ def call_tool(system: str, user: str, tool: dict, max_tokens: int = 4000, journa
                 resources={"outil": tool["name"], "fournisseur": "demo", "modele": model},
                 duration_ms=int((time.time() - t0) * 1000),
             )
-        return out, usage
+        return coerce_tool_output(out, tool.get("name") or ""), usage
 
     if not config.provider_has_key(provider) and provider != "demo":
         raise LLMError(
@@ -302,6 +597,7 @@ def call_tool(system: str, user: str, tool: dict, max_tokens: int = 4000, journa
             "Saisissez la clé dans la barre latérale, renseignez la variable d'environnement, ou activez le Mode Démo."
         )
 
+    _journal_in_flight()
     t0 = time.time()
     if provider == "gemini":
         chain = gemini_fallback_chain(model)
@@ -312,8 +608,10 @@ def call_tool(system: str, user: str, tool: dict, max_tokens: int = 4000, journa
                 out, usage = _with_retry(
                     lambda candidate=candidate: _gemini_call(system, user, tool, max_tokens, candidate, cancel_event=cancel_event),
                     journal=journal, label=f"gemini/{candidate}/{tool['name']}", cancel_event=cancel_event,
+                    attempts=config.GEMINI_MAX_RETRIES,
                 )
                 model = candidate
+                _remember_gemini_model(candidate)
                 break
             except AuditCancelled:
                 raise
@@ -321,14 +619,15 @@ def call_tool(system: str, user: str, tool: dict, max_tokens: int = 4000, journa
                 last = e
                 if i + 1 < len(chain) and _is_unavailable(e):
                     nxt = chain[i + 1]
+                    code = "404" if "404" in str(e) else ("429" if "429" in str(e) else "503")
                     if journal is not None:
                         journal.add(
                             "repli",
-                            f"{candidate} indisponible (503) → bascule automatique sur {nxt}",
+                            f"{candidate} indisponible ({code}) → bascule automatique sur {nxt}",
                             status="alerte",
                             kind="retry",
                             title="Bascule de modèle Gemini",
-                            resources={"modele_indisponible": candidate, "modele_suivant": nxt},
+                            resources={"modele_indisponible": candidate, "modele_suivant": nxt, "code": code},
                         )
                     continue
                 raise
@@ -337,11 +636,9 @@ def call_tool(system: str, user: str, tool: dict, max_tokens: int = 4000, journa
     else:
         def _invoke():
             if provider == "anthropic":
-                return _anthropic_call(system, user, tool, max_tokens, model)
-            if provider == "openai":
-                return _openai_compatible_call(system, user, tool, max_tokens, model, groq=False)
-            if provider == "groq":
-                return _openai_compatible_call(system, user, tool, max_tokens, model, groq=True)
+                return _anthropic_call(system, user, tool, max_tokens, model, cancel_event=cancel_event)
+            if provider in {"openai", "groq", "xai", "openrouter", "custom"}:
+                return _openai_compatible_call(system, user, tool, max_tokens, model, provider=provider, cancel_event=cancel_event)
             raise LLMError(f"Fournisseur inconnu : {provider}")
 
         out, usage = _with_retry(_invoke, journal=journal, label=f"{provider}/{tool['name']}", cancel_event=cancel_event)
@@ -356,4 +653,4 @@ def call_tool(system: str, user: str, tool: dict, max_tokens: int = 4000, journa
                        "jetons_entree": usage.get("input_tokens"), "jetons_sortie": usage.get("output_tokens")},
             duration_ms=int((time.time() - t0) * 1000),
         )
-    return out, usage
+    return coerce_tool_output(out, tool.get("name") or ""), usage
