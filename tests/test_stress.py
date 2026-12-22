@@ -240,7 +240,7 @@ class ChaosClient:
     def __init__(self, timeout=None):
         self.closed = False
 
-    def post(self, url, params=None, json=None):
+    def post(self, url, params=None, json=None, headers=None):
         payload = json or {}
         tool = "enregistrer_constat"
         user = ""
@@ -257,7 +257,7 @@ class ChaosClient:
                 return FakeResp(503, text="UNAVAILABLE")
             if Chaos.batch_calls == 3:
                 return FakeResp(429, text="rate limit")
-        if tool == "enregistrer_constat" and "AUTO-CORRECTION" in user:
+        if tool == "enregistrer_constats_lot" and "AUTO-CORRECTION" in user:
             Chaos.correction_calls += 1
             raise ConnectionError("httpx.ReadError simulated")
         out, _ = demo_mod.call_tool(system, user, {"name": tool})
