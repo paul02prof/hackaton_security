@@ -19,14 +19,14 @@ PROVIDERS = {
     "anthropic": {
         "label": "Anthropic",
         "env_key": "ANTHROPIC_API_KEY",
-        "default_model": os.getenv("MODEL", "claude-sonnet-4-5"),
-        "models": ["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"],
+        "default_model": os.getenv("MODEL", "claude-sonnet-5-6"),
+        "models": ["claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-6", "claude-sonnet-4-6"],
     },
     "openai": {
         "label": "OpenAI",
         "env_key": "OPENAI_API_KEY",
-        "default_model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-        "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1"],
+        "default_model": os.getenv("OPENAI_MODEL", "gpt-5-mini"),
+        "models": ["gpt-5-mini", "gpt-5-nano", "gpt-5.2", "gpt-4.1", "gpt-6.2-sol"],
     },
     "gemini": {
         "label": "Google Gemini",
@@ -38,22 +38,22 @@ PROVIDERS = {
         "label": "Groq (compatible OpenAI)",
         "env_key": "GROQ_API_KEY",
         "base_url": "https://api.groq.com/openai/v1",
-        "default_model": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
-        "models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        "default_model": os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+        "models": ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3-32b", "qwen/qwen3.8-27b"],
     },
     "xai": {
         "label": "xAI (Grok)",
         "env_key": "XAI_API_KEY",
         "base_url": "https://api.x.ai/v1",
-        "default_model": os.getenv("XAI_MODEL", "grok-3-mini"),
-        "models": ["grok-3-mini", "grok-3", "grok-4"],
+        "default_model": os.getenv("XAI_MODEL", "grok-4.3"),
+        "models": ["grok-4.3", "grok-4.20", "grok-4.7", "grok-4", "grok-3-mini"],
     },
     "openrouter": {
         "label": "OpenRouter",
         "env_key": "OPENROUTER_API_KEY",
         "base_url": "https://openrouter.ai/api/v1",
-        "default_model": os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini"),
-        "models": ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-5", "google/gemini-2.5-flash", "meta-llama/llama-3.3-70b-instruct"],
+        "default_model": os.getenv("OPENROUTER_MODEL", "openai/gpt-5-mini"),
+        "models": ["anthropic/claude-sonnet-5-6", "openai/gpt-5-mini", "google/gemini-3.5-flash-lite", "x-ai/grok-4.3", "qwen/qwen3-32b"],
     },
     "custom": {
         "label": "Compatible OpenAI personnalisé (DeepSeek, Ollama…)",
@@ -122,6 +122,8 @@ _RUNTIME = {
     "pii": True,            # pseudonymisation avant envoi au modèle
     "api_key": "",          # clé saisie dans l'interface, mémoire de session uniquement
     "base_url": "",         # URL du fournisseur compatible OpenAI personnalisé
+    "session_keys": {},     # clés par fournisseur, mémoire uniquement
+    "key_sources": {},      # session | env | none, aligné sur session_keys
 }
 _THREAD_RUNTIME = threading.local()
 
@@ -136,7 +138,11 @@ def bind_thread_runtime(snapshot: dict | None = None) -> bool:
     if getattr(_THREAD_RUNTIME, "runtime", None) is not None and snapshot is None:
         return False
     base = dict(snapshot) if snapshot is not None else dict(_runtime_store())
-    _THREAD_RUNTIME.runtime = {k: base.get(k, _RUNTIME[k]) for k in _RUNTIME}
+    copied = {}
+    for k in _RUNTIME:
+        val = base.get(k, _RUNTIME[k])
+        copied[k] = dict(val) if isinstance(_RUNTIME[k], dict) else val
+    _THREAD_RUNTIME.runtime = copied
     return True
 
 
@@ -161,17 +167,42 @@ def env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in {"1", "true", "oui", "yes", "on"}
 
 
-def api_key_for(provider: str) -> str:
-    """Clé de session si elle vise ce fournisseur, sinon variable d'environnement. Jamais journalisée."""
-    store = _runtime_store()
-    runtime_key = (store.get("api_key") or "").strip()
-    runtime_provider = store.get("provider")
-    if runtime_key and (runtime_provider in (None, provider)):
-        return runtime_key
+def env_api_key(provider: str) -> str:
+    """Clé lue dans l'environnement, jamais journalisée."""
     if provider == "gemini":
         return (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
     env_key = (PROVIDERS.get(provider) or {}).get("env_key")
     return (os.getenv(env_key) or "").strip() if env_key else ""
+
+
+def resolve_api_key(provider: str) -> tuple[str, str]:
+    """Retourne (clé, source) avec source parmi session, env, none. Jamais journalisée.
+
+    Dès que l'interface a publié key_sources, cette publication fait foi : une clé
+    runtime laissée par le rendu précédent ne peut plus contredire le champ vide.
+    """
+    store = _runtime_store()
+    sources = store.get("key_sources") or {}
+    published = store.get("session_keys") or {}
+    if provider in sources:
+        source = sources.get(provider) or "none"
+        key = str(published.get(provider) or "").strip()
+        if source in {"session", "env"} and key:
+            return key, source
+        return "", "none"
+    runtime_key = (store.get("api_key") or "").strip()
+    runtime_provider = store.get("provider")
+    if runtime_key and runtime_provider in (None, provider):
+        return runtime_key, "session"
+    env = env_api_key(provider)
+    if env:
+        return env, "env"
+    return "", "none"
+
+
+def api_key_for(provider: str) -> str:
+    """Clé retenue pour ce fournisseur. Jamais journalisée."""
+    return resolve_api_key(provider)[0]
 
 
 def require_http_base_url(url: str | None) -> str:
@@ -206,7 +237,7 @@ def provider_has_key(provider: str) -> bool:
         return True
     if provider == "custom":
         return bool(base_url_for("custom"))
-    return bool(api_key_for(provider))
+    return bool(resolve_api_key(provider)[0])
 
 
 def detect_provider() -> str:

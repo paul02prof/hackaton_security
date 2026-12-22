@@ -14,7 +14,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from core import config, doctype, export, i18n, lawindex, pipeline, workflow
+from core import config, doctype, export, i18n, lawindex, llm, pipeline, workflow
 from core.pipeline import final_view
 
 st.set_page_config(page_title="Conformité 2024/017 — Agent d'audit", page_icon="⚖️", layout="wide")
@@ -104,6 +104,65 @@ def tr(key: str, **kwargs) -> str:
     return i18n.t(key, _lang(), **kwargs)
 
 
+_KEY_PROVIDERS = ("anthropic", "openai", "gemini", "groq", "xai", "openrouter", "custom")
+
+
+def _secret_value(name: str) -> str:
+    try:
+        return str(st.secrets.get(name) or "").strip()
+    except Exception:
+        return ""
+
+
+def _external_key(provider: str) -> str:
+    env = config.env_api_key(provider)
+    if env:
+        return env
+    if provider == "gemini":
+        return _secret_value("GEMINI_API_KEY") or _secret_value("GOOGLE_API_KEY")
+    env_name = (config.PROVIDERS.get(provider) or {}).get("env_key")
+    return _secret_value(env_name) if env_name else ""
+
+
+def _sync_session_keys():
+    """Lit les champs de clé déjà présents dans la session, avant tout affichage."""
+    keys = {str(pid): str(value or "").strip() for pid, value in dict(ss.get("api_keys") or {}).items()}
+    for pid in _KEY_PROVIDERS:
+        widget = f"api_key_input_{pid}"
+        if widget in ss:
+            keys[pid] = str(ss.get(widget) or "").strip()
+    ss.api_keys = keys
+    return keys
+
+
+def _session_key(provider: str) -> str:
+    return str((ss.get("api_keys") or {}).get(provider) or "").strip()
+
+
+def _publish_session_keys():
+    """Publie les clés de session avant le sélecteur, pour un libellé immédiat."""
+    keys = _sync_session_keys()
+    published = {}
+    sources = {}
+    for pid in _KEY_PROVIDERS:
+        session_key = keys.get(pid) or ""
+        if session_key:
+            published[pid] = session_key
+            sources[pid] = "session"
+        else:
+            external = _external_key(pid)
+            published[pid] = external
+            sources[pid] = "env" if external else "none"
+    config.set_runtime(session_keys=published, key_sources=sources)
+    return keys
+
+
+def _provider_ready(provider: str) -> bool:
+    if provider == "custom":
+        return bool((ss.get("custom_base_url") or config.base_url_for("custom") or "").strip())
+    return bool(config.resolve_api_key(provider)[0])
+
+
 def _rerun_app():
     """Relance toute l'application, y compris depuis un fragment Streamlit."""
     try:
@@ -134,7 +193,7 @@ def reset_session():
         ss.custom_base_url = ""
     if "custom_model_name" in ss:
         ss.custom_model_name = ""
-    config.set_runtime(provider=None, model=None, demo=None, pii=True, api_key="", base_url="")
+    config.set_runtime(provider=None, model=None, demo=None, pii=True, api_key="", base_url="", session_keys={}, key_sources={})
 
 
 def _status_badge(status: str) -> str:
@@ -199,8 +258,9 @@ with st.sidebar:
     reviewer = st.text_input(tr("reviewer"), key="reviewer", placeholder=tr("reviewer_ph"))
 
     st.markdown(tr("engine"))
+    _publish_session_keys()
     demo_default = config.detect_provider() == "demo" or not any(
-        config.provider_has_key(p) for p in ("anthropic", "openai", "gemini", "groq", "xai", "openrouter")
+        _provider_ready(p) for p in ("anthropic", "openai", "gemini", "groq", "xai", "openrouter")
     )
     demo_mode = st.toggle(tr("demo_toggle"), value=demo_default, key="demo_mode_toggle", help=tr("demo_help"))
     provider_ids = ["anthropic", "openai", "gemini", "groq", "xai", "openrouter", "custom"]
@@ -212,7 +272,7 @@ with st.sidebar:
         st.success(tr("demo_on"))
     else:
         provider = st.selectbox(tr("provider"), provider_ids, key="provider_select", format_func=lambda k: provider_labels[k] + (
-            "" if config.provider_has_key(k) else tr("key_missing_suffix")))
+            "" if (k == "custom" or config.resolve_api_key(k)[0]) else tr("key_missing_suffix")))
         key_names = {
             "anthropic": "ANTHROPIC_API_KEY",
             "openai": "OPENAI_API_KEY",
@@ -241,8 +301,17 @@ with st.sidebar:
             if env_model and env_model not in models:
                 models = [env_model] + models
             idx = models.index(env_model) if env_model in models else 0
-            model = st.selectbox(tr("model"), models, index=idx, key=f"model_select_{provider}") if models else env_model
-            if provider in {"xai", "openrouter"}:
+            discovered = [m for m in (ss.get(f"models_{provider}") or []) if m]
+            if discovered:
+                models = discovered
+                if env_model and env_model not in models:
+                    models = [env_model] + models
+                idx = models.index(env_model) if env_model in models else 0
+            model_key = f"model_select_{provider}"
+            if models and model_key in ss and ss.get(model_key) not in models:
+                ss[model_key] = models[0]
+            model = st.selectbox(tr("model"), models, index=idx, key=model_key) if models else env_model
+            if provider in {"anthropic", "openai", "gemini", "xai", "openrouter", "groq"}:
                 custom_model = st.text_input(
                     tr("custom_model"),
                     key=f"custom_model_{provider}",
@@ -252,33 +321,66 @@ with st.sidebar:
                     model = custom_model.strip()
             base_url = config.base_url_for(provider) or ""
         key_widget = f"api_key_input_{provider}"
+        if key_widget not in ss and _session_key(provider):
+            ss[key_widget] = _session_key(provider)
         key_label = (
             tr("api_key_optional")
             if provider == "custom"
             else tr("api_key", label=provider_labels[provider], env=key_names[provider])
         )
+
+        def _store_typed_key(pid=provider, widget=key_widget):
+            ss.api_keys[pid] = str(ss.get(widget) or "").strip()
+            ss.api_key_session = ss.api_keys[pid]
+
+        def _clear_api_key(pid=provider, widget=key_widget):
+            # Le callback s'exécute avant les widgets : le champ peut être vidé sans erreur d'instanciation.
+            ss[widget] = ""
+            keys = dict(ss.get("api_keys") or {})
+            keys[pid] = ""
+            ss.api_keys = keys
+            ss.api_key_session = ""
+            published = dict(config.get_runtime().get("session_keys") or {})
+            sources = dict(config.get_runtime().get("key_sources") or {})
+            external = _external_key(pid)
+            published[pid] = external
+            sources[pid] = "env" if external else "none"
+            config.set_runtime(api_key="", session_keys=published, key_sources=sources)
+
         typed = st.text_input(
             key_label,
             type="password",
             key=key_widget,
             help=tr("api_key_help"),
+            on_change=_store_typed_key,
         )
-        if st.button(tr("clear_key"), width="stretch"):
-            ss[key_widget] = ""
-            ss.api_keys[provider] = ""
-            ss.api_key_session = ""
-            config.set_runtime(api_key="")
+        ss.api_keys[provider] = (typed or "").strip()
+        ss.api_key_session = ss.api_keys[provider]
+        st.button(tr("validate_key"), width="stretch", on_click=_store_typed_key)
+        st.button(tr("clear_key"), width="stretch", on_click=_clear_api_key)
+        _key, key_source = config.resolve_api_key(provider)
+        if key_source == "session":
+            st.success(tr("key_active_session"))
+        elif key_source == "env":
+            st.success(tr("key_active_env"))
+        elif provider != "custom":
+            st.warning(tr("key_needed"))
+        if provider != "custom" and key_source != "none" and st.button(tr("load_models"), width="stretch"):
+            loaded = llm.list_accessible_models(provider)
+            if loaded:
+                ss[f"models_{provider}"] = loaded
+                ss["models_notice"] = tr("models_loaded")
+            else:
+                ss["models_notice"] = tr("models_fallback")
             st.rerun()
-        ss.api_keys[provider] = typed or ""
-        ss.api_key_session = ss.api_keys.get(provider) or ""
-        if provider != "custom" and not (ss.api_key_session or config.provider_has_key(provider)):
-            st.warning(tr("key_absent", label=provider_labels[provider]))
+        if ss.get("models_notice") and provider != "demo":
+            st.caption(ss.models_notice)
         if provider == "custom" and not (base_url or "").strip():
             st.warning(tr("base_url_required"))
     pii_on = st.toggle(tr("pii_toggle"), value=True, key="pii_toggle", help=tr("pii_help"))
     config.set_runtime(
         provider=provider, model=model, demo=demo_mode, pii=pii_on,
-        api_key="" if demo_mode else (ss.api_key_session or ""),
+        api_key="" if demo_mode else config.resolve_api_key(provider)[0],
         base_url="" if demo_mode or provider != "custom" else (base_url or ""),
     )
 
@@ -352,7 +454,7 @@ with tab_import:
     type_choice = c1.selectbox(tr("doc_type"), [tr("auto_type")] + [f"{k} — {i18n.mapped('doctype', k, _lang())}" for k in doctype.TYPES if k != "autre"])
     accept_suspect = c2.checkbox(tr("accept_injection"), help=tr("accept_injection_help"))
     selected = sample_by_label.get(pick)
-    can_run = (up is not None or selected is not None) and (demo_mode or config.provider_has_key(provider)) and not ss.audit_running
+    can_run = (up is not None or selected is not None) and (demo_mode or _provider_ready(provider)) and not ss.audit_running
     if selected:
         st.caption(selected.get("summary") or "")
         if selected.get("category") == "pieges_injections":
@@ -495,7 +597,18 @@ with tab_import:
                 st.write(f"• {e}")
             if run.security.get("error"):
                 err = str(run.security["error"])
-                st.error(err.split(" Détail : ")[0])
+                shown = err.split(" Détail : ")[0]
+                if shown.startswith("PDF_SCANNED:"):
+                    shown = i18n.mapped("stop", "pdf_scanned", _lang())
+                elif "PDF illisible ou corrompu" in shown:
+                    shown = i18n.mapped("stop", "pdf_corrupt", _lang())
+                elif "PDF chiffré" in shown:
+                    shown = i18n.mapped("stop", "pdf_encrypted", _lang())
+                elif "DOCX illisible" in shown:
+                    shown = i18n.mapped("stop", "docx_corrupt", _lang())
+                elif "trop court" in shown:
+                    shown = i18n.mapped("stop", "doc_too_short", _lang())
+                st.error(shown)
                 if " Détail : " in err or len(err) > 180:
                     with st.expander("Détail technique"):
                         st.code(err)
@@ -510,7 +623,7 @@ with tab_import:
                 parts.append(tr("progress_extract"))
             parts.append(tr("progress_criteria", done=done_n, total=total_n))
             st.info(tr("progress", parts=", ".join(parts)))
-            resume_disabled = (not demo_mode) and (not config.provider_has_key(provider))
+            resume_disabled = (not demo_mode) and (not _provider_ready(provider))
             if st.button(
                 tr("resume", provider=provider, model=model),
                 type="primary",
@@ -665,7 +778,7 @@ with tab_find:
         m2.metric(tr("level_metric"), str(sc.get("niveau_conformite")))
         m3.metric(tr("undecided"), sc["undecided"])
         m4.metric(tr("todo_metric"), len(todo))
-        if run.security["risk"] in ("élevé", "modéré"):
+        if (run.security.get("risk") or "aucun") != "aucun" or run.security.get("signals"):
             st.warning(tr("injection_review"))
         if not locked and todo:
             if st.button(tr("accept_all"), key="btn_accept_all_step1"):
@@ -675,7 +788,7 @@ with tab_find:
                 n_indet = sum(1 for f in run.findings if f.get("status") == "indetermine")
                 st.warning(tr("accept_warn", n=len(todo)))
                 if run.security["risk"] in ("élevé", "modéré"):
-                    st.warning(tr("accept_injection"))
+                    st.warning(tr("accept_injection_warn"))
                 if n_indet:
                     st.warning(tr("accept_indet", n=n_indet))
                 c_ok, c_no = st.columns(2)
