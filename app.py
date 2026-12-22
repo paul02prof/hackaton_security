@@ -746,6 +746,8 @@ with tab_import:
             ))
         st.caption(tr("engine_line", provider=getattr(run, "provider", "?"), model=getattr(run, "model", "?"))
                    + (tr("engine_demo") if getattr(run, "demo", False) else ""))
+        if getattr(run, "audit_duration_ms", None) is not None and not run.stop_reason:
+            st.metric(tr("audit_time"), pipeline.format_audit_duration(run.audit_duration_ms, _lang()), help=tr("audit_time_help"))
 
 # --------------------------------------------------------------------------- 2. raisonnement
 with tab_reason:
@@ -763,6 +765,8 @@ with tab_reason:
         run = ss.run
         events = (run.journal.to_list() if run else None) or ss.live_events or list((ss.audit_box or {}).get("events") or [])
         render_reasoning(events, expanded_live=False)
+        if run and not run.stop_reason and getattr(run, "audit_duration_ms", None):
+            st.metric(tr("audit_time"), pipeline.format_audit_duration(run.audit_duration_ms, _lang()), help=tr("audit_time_help"))
 
 # --------------------------------------------------------------------------- 3. constats
 with tab_find:
@@ -778,6 +782,7 @@ with tab_find:
         m2.metric(tr("level_metric"), str(sc.get("niveau_conformite")))
         m3.metric(tr("undecided"), sc["undecided"])
         m4.metric(tr("todo_metric"), len(todo))
+        st.caption(tr("audit_time") + " : " + pipeline.format_audit_duration(getattr(run, "audit_duration_ms", 0), _lang()) + " · " + tr("audit_time_note"))
         if (run.security.get("risk") or "aucun") != "aucun" or run.security.get("signals"):
             st.warning(tr("injection_review"))
         if not locked and todo:
@@ -968,7 +973,7 @@ with tab_journal:
             a.metric(tr("metric_extracts"), f"{(m['extraction']['taux_extraits_verifies'] or 0):.0%}")
             b.metric(tr("metric_citations"), f"{(m['evaluation']['taux_citations_verifiees'] or 0):.0%}")
             c.metric(tr("metric_corrections"), m["evaluation"].get("auto_corrections_reussies", 0))
-            d.metric(tr("metric_duration"), f"{m['performance']['duree_totale_ms'] / 1000:.1f} s")
+            d.metric(tr("audit_time"), pipeline.format_audit_duration(m["performance"].get("audit_duration_ms") or getattr(run, "audit_duration_ms", 0), _lang()), help=tr("audit_time_help"))
             with st.expander(tr("all_metrics")):
                 st.json(m)
 
@@ -986,23 +991,44 @@ with tab_report:
             st.metric(tr("provisional"), f"{run.score.get('score')} / 100")
     else:
         mdl = export.build_model(run)
+        lang = _lang()
         st.success(tr("validated_export", by=html.escape(str(mdl["validated_by"])), at=html.escape(str(mdl["validated_at"]))))
         s = mdl["score"]
         k1, k2, k3 = st.columns(3)
         k1.metric(tr("score"), f"{s['score']} / 100")
         k2.metric(tr("level"), str(s.get("niveau_conformite")))
         k3.metric(tr("points"), len(mdl["todo"]))
+        st.metric(tr("audit_time"), pipeline.format_audit_duration(mdl.get("audit_duration_ms") or 0, _lang()), help=tr("audit_time_help"))
+        if s.get("score") is not None:
+            st.progress(min(1.0, max(0.0, float(s["score"]) / 100)))
+        from core.report import all_items, decision_label, status_label
+        st.markdown(f"**{tr('summary_table')}**")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Code": item["id"],
+                    "Critère": item["label"],
+                    "Verdict": status_label(item["status"], lang),
+                    "Gravité": item.get("niveau"),
+                    "Contrôle": f"{decision_label((item.get('human') or {}).get('decision'), lang)} {(item.get('human') or {}).get('reviewer') or ''}".strip(),
+                }
+                for item in all_items(mdl)
+            ]),
+            hide_index=True,
+            width="stretch",
+        )
         cols = st.columns(len(export.FORMATS))
 
         def log_export(fmt):
             run.journal.add("export", f"Export {fmt.upper()} téléchargé après validation par {run.workflow['validated_by']}.",
                             actor=f"humain:{run.workflow['validated_by']}", resources={"format": fmt})
         for col, (fmt, (name, mime)) in zip(cols, export.FORMATS.items()):
-            data, fname, _ = export.export(run, fmt, log=False)
-            col.download_button(f"⬇ {name}", data, fname, mime, on_click=log_export, args=(fmt,), width="stretch")
+            data, fname, _ = export.export(run, fmt, log=False, lang=lang)
+            label = tr("download_html") if fmt == "html" else f"⬇ {name}"
+            col.download_button(label, data, fname, mime, on_click=log_export, args=(fmt,), width="stretch")
         st.caption(tr("export_caption"))
         with st.expander(tr("preview"), expanded=True):
-            st.markdown(html.escape(export.to_markdown(mdl)).replace("\n", "  \n"))
+            st.html(export.to_html(mdl, lang))
 
 # --------------------------------------------------------------------------- 6. loi
 with tab_law:
