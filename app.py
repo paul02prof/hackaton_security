@@ -1,4 +1,4 @@
-"""Interface Streamlit — Agent d'audit de conformité (loi camerounaise n° 2024/017).
+"""Interface Streamlit : Agent d'audit de conformité (loi camerounaise n° 2024/017).
 
 Lancer :  streamlit run app.py
 Confidentialité : le document n'est jamais écrit sur disque, son texte est purgé de la mémoire dès la fin de l'audit,
@@ -17,7 +17,7 @@ import streamlit as st
 from core import config, doctype, export, i18n, lawindex, llm, pipeline, workflow
 from core.pipeline import final_view
 
-st.set_page_config(page_title="Conformité 2024/017 — Agent d'audit", page_icon="⚖️", layout="wide")
+st.set_page_config(page_title="Conformité 2024/017 : Agent d'audit", page_icon="⚖️", layout="wide")
 
 # --------------------------------------------------------------------------- style SaaS
 st.markdown("""
@@ -49,6 +49,30 @@ h1, h2, h3 { font-family: "Fraunces", Georgia, serif; letter-spacing: -0.02em; }
 .diff-before { background: #f8efe8; border-left: 4px solid #c46b3a; padding: .6rem .8rem; border-radius: 8px; }
 .diff-after { background: #e8f6ef; border-left: 4px solid #0f6e56; padding: .6rem .8rem; border-radius: 8px; }
 .small-muted { color: #5c675f; font-size: .88rem; }
+.upload-file {
+  display: flex; align-items: center; gap: .7rem; min-width: 0;
+}
+.upload-file-icon {
+  flex: 0 0 auto; width: 2.3rem; height: 2.3rem; border-radius: 10px;
+  display: flex; align-items: center; justify-content: center;
+  background: #e8f6ef; font-size: 1.15rem;
+}
+.upload-file-text { min-width: 0; }
+.upload-file-name {
+  display: block; font-weight: 700; color: #0f3d34; line-height: 1.3;
+  overflow-wrap: anywhere; word-break: break-word;
+}
+.upload-file-meta {
+  display: block; margin-top: .28rem; color: #5c675f; font-size: .86rem; line-height: 1.3;
+}
+.upload-ext {
+  display: inline-block; margin-left: .4rem; padding: 0 .4rem; border-radius: 999px;
+  background: #f3f0e8; color: #0f6e56; font-size: .72rem; font-weight: 700; letter-spacing: .03em;
+  vertical-align: middle;
+}
+div[data-testid="stButton"] button[kind="secondary"]:hover {
+  border-color: #0f6e56; color: #0f6e56;
+}
 div[data-testid="stSidebar"] { background: #f3f0e8; }
 @media (max-width: 768px) {
   .block-container { padding: 0.75rem; }
@@ -65,8 +89,12 @@ div[data-testid="stSidebar"] { background: #f3f0e8; }
   [data-testid="stHeader"] button, [data-testid="stBaseButton-header"] {
     min-height: 44px;
   }
+  @media (max-width: 480px) {
+    div[data-testid="stHorizontalBlock"]:has(.upload-file) { flex-direction: column; align-items: stretch; }
+    div[data-testid="stHorizontalBlock"]:has(.upload-file) div[data-testid="stButton"] button { width: 100%; }
+  }
   .diff-before, .diff-after { margin-bottom: 0.5rem; }
-  .reason-card, .diff-before, .diff-after, blockquote {
+  .reason-card, .diff-before, .diff-after, blockquote, .upload-card {
     overflow-wrap: anywhere; word-break: break-word;
   }
   div[data-testid="stMetric"] { padding: 0.25rem 0.15rem; }
@@ -79,6 +107,7 @@ div[data-testid="stSidebar"] { background: #f3f0e8; }
 ss = st.session_state
 ss.setdefault("run", None)
 ss.setdefault("uploader_key", 0)
+ss.setdefault("uploaded_doc", None)
 ss.setdefault("flash", None)
 ss.setdefault("live_events", [])
 ss.setdefault("audit_running", False)
@@ -171,6 +200,33 @@ def _rerun_app():
         st.rerun()
 
 
+def _human_size(size: int, lang: str) -> str:
+    size = int(size or 0)
+    if size >= 1024 * 1024:
+        value = size / (1024 * 1024)
+        unit = "MB" if lang == "en" else "Mo"
+    else:
+        value = size / 1024
+        unit = "KB" if lang == "en" else "Ko"
+    text = f"{value:.1f}"
+    if lang != "en":
+        text = text.replace(".", ",")
+    return f"{text} {unit}"
+
+
+def _store_uploaded_doc():
+    uploaded = ss.get(f"up{ss.uploader_key}")
+    if uploaded is None:
+        return
+    data = uploaded.getvalue()
+    ss.uploaded_doc = {"name": uploaded.name, "data": data, "size": len(data)}
+
+
+def _clear_uploaded_doc():
+    ss.uploaded_doc = None
+    ss.uploader_key += 1
+
+
 def reset_session():
     if ss.get("cancel_event") is not None:
         ss.cancel_event.set()
@@ -178,6 +234,7 @@ def reset_session():
     ss.audit_checkpoint = None
     ss.long_doc_payload = None
     ss.uploader_key += 1
+    ss.uploaded_doc = None
     ss.flash = None
     ss.live_events = []
     ss.audit_running = False
@@ -202,7 +259,7 @@ def _status_badge(status: str) -> str:
 
 
 def render_reasoning(events: list[dict], expanded_live: bool = False):
-    """Panneau de raisonnement : blocs dépliables façon « étapes de réflexion »."""
+    """Panneau de raisonnement : blocs dépliables, une étape par bloc."""
     if not events:
         st.info(tr("reason_empty"))
         return
@@ -239,7 +296,7 @@ def render_reasoning(events: list[dict], expanded_live: bool = False):
                     if passages:
                         st.caption(tr("articles"))
                         for p in passages:
-                            st.markdown(f"> **Art. {p.get('article')}** — {p.get('passage')}")
+                            st.markdown(f"> **Art. {p.get('article')}** : {p.get('passage')}")
                     with st.popover(tr("tech")):
                         st.json(res)
 
@@ -449,12 +506,40 @@ with tab_import:
         sample_labels.append(label)
         sample_by_label[label] = d
     pick = st.selectbox(tr("dataset"), sample_labels, key="dataset_pick")
-    up = st.file_uploader(tr("upload"), type=[e.strip(".") for e in sorted(config.ALLOWED_EXT)], key=f"up{ss.uploader_key}")
+    uploaded_doc = ss.get("uploaded_doc")
+    if uploaded_doc:
+        size_txt = _human_size(uploaded_doc.get("size") or len(uploaded_doc.get("data") or b""), _lang())
+        filename = str(uploaded_doc.get("name") or "")
+        ext = Path(filename).suffix.replace(".", "").upper() or "FILE"
+        with st.container(border=True):
+            left, right = st.columns([5, 1.4], vertical_alignment="center")
+            with left:
+                st.markdown(
+                    '<div class="upload-file">'
+                    '<div class="upload-file-icon">📄</div>'
+                    '<div class="upload-file-text">'
+                    f'<span class="upload-file-name">{html.escape(filename)}<span class="upload-ext">{html.escape(ext)}</span></span>'
+                    f'<span class="upload-file-meta">{html.escape(tr("uploaded_doc"))} · {html.escape(size_txt)}</span>'
+                    "</div></div>",
+                    unsafe_allow_html=True,
+                )
+            with right:
+                st.button(tr("remove_upload"), key="remove_uploaded_doc", on_click=_clear_uploaded_doc, width="stretch")
+    else:
+        uploaded = st.file_uploader(
+            tr("upload"),
+            type=[e.strip(".") for e in sorted(config.ALLOWED_EXT)],
+            key=f"up{ss.uploader_key}",
+            on_change=_store_uploaded_doc,
+        )
+        if uploaded is not None:
+            _store_uploaded_doc()
+            st.rerun()
     c1, c2 = st.columns(2)
-    type_choice = c1.selectbox(tr("doc_type"), [tr("auto_type")] + [f"{k} — {i18n.mapped('doctype', k, _lang())}" for k in doctype.TYPES if k != "autre"])
+    type_choice = c1.selectbox(tr("doc_type"), [tr("auto_type")] + [f"{k} : {i18n.mapped('doctype', k, _lang())}" for k in doctype.TYPES if k != "autre"])
     accept_suspect = c2.checkbox(tr("accept_injection"), help=tr("accept_injection_help"))
     selected = sample_by_label.get(pick)
-    can_run = (up is not None or selected is not None) and (demo_mode or _provider_ready(provider)) and not ss.audit_running
+    can_run = (bool(ss.get("uploaded_doc")) or selected is not None) and (demo_mode or _provider_ready(provider)) and not ss.audit_running
     if selected:
         st.caption(selected.get("summary") or "")
         if selected.get("category") == "pieges_injections":
@@ -485,6 +570,7 @@ with tab_import:
                     ss.flash = tr("flash_stopped")
                 elif not new.stop_reason:
                     ss.uploader_key += 1
+                    ss.uploaded_doc = None
                     ss.flash = tr("flash_done")
                 st.rerun()
         else:
@@ -533,9 +619,10 @@ with tab_import:
             from core import llm as llm_mod
             llm_mod.request_cancel(ss.cancel_event)
         # Automatique : ne jamais imposer le type du manifeste. Le type n'est forcé que si l'utilisateur le choisit.
-        forced = None if type_choice == tr("auto_type") else type_choice.split(" — ")[0]
-        if up is not None:
-            fname, payload = up.name, up.getvalue()
+        forced = None if type_choice == tr("auto_type") else type_choice.split(" : ")[0]
+        uploaded_doc = ss.get("uploaded_doc")
+        if uploaded_doc:
+            fname, payload = uploaded_doc["name"], uploaded_doc["data"]
         else:
             rel = selected.get("path") or selected.get("file")
             fpath = dataset_root / rel
@@ -559,7 +646,7 @@ with tab_import:
                 box["run"] = pipeline.run_audit(
                     fname, payload, accept_suspect=accept_suspect, forced_type=forced,
                     on_event=_on_event, pii_enabled=pii_on, cancel_event=cancel,
-                    long_doc_mode="ask",
+                    long_doc_mode="ask", language=_lang(),
                 )
             except Exception as e:
                 box["error"] = str(e)
@@ -692,7 +779,7 @@ with tab_import:
                             forced_type=saved.get("forced_type"),
                             pii_enabled=saved.get("pii_enabled"),
                             on_event=_on_event, cancel_event=cancel,
-                            long_doc_mode=mode,
+                            long_doc_mode=mode, language=_lang(),
                         )
                     except Exception as e:
                         box["error"] = str(e)
@@ -783,6 +870,19 @@ with tab_find:
         m3.metric(tr("undecided"), sc["undecided"])
         m4.metric(tr("todo_metric"), len(todo))
         st.caption(tr("audit_time") + " : " + pipeline.format_audit_duration(getattr(run, "audit_duration_ms", 0), _lang()) + " · " + tr("audit_time_note"))
+        counts = (sc or {}).get("counts") or {}
+        if counts:
+            st.caption(tr(
+                "score_detail",
+                conforme=counts.get("conforme", 0),
+                partiel=counts.get("partiel", 0),
+                non_conforme=counts.get("non_conforme", 0),
+                applicable=(sc or {}).get("applicable", 0),
+                version=(sc or {}).get("scoring_version") or config.SCORING_VERSION,
+            ))
+            st.caption(sc.get("method") or "")
+        if getattr(run, "cache_hit", False):
+            st.info(tr("cache_hit"))
         if (run.security.get("risk") or "aucun") != "aucun" or run.security.get("signals"):
             st.warning(tr("injection_review"))
         if not locked and todo:
@@ -833,7 +933,7 @@ with tab_find:
             h = f["human"]
             badge = "✋" if is_todo else ("👤" if h["decision"] else "")
             extra = tr("self_corrected") if f.get("self_corrected") else ""
-            title = f"{ICON.get(v['niveau'], '⬜')} {f['criterion_id']} · {f['label']} — {STATUS_ICON.get(v['status'], '')} {shown_status} · {tr('severity_word')} {i18n.mapped('level', v['niveau'], _lang())} {badge}{extra}"
+            title = f"{ICON.get(v['niveau'], '⬜')} {f['criterion_id']} · {f['label']} : {STATUS_ICON.get(v['status'], '')} {shown_status} · {tr('severity_word')} {i18n.mapped('level', v['niveau'], _lang())} {badge}{extra}"
             with st.expander(title, expanded=False):
                 st.caption((tr("good_practice") if f["nature"] == "bonne_pratique" else tr("legal")) +
                            f" · {tr('articles_given')} : {', '.join(f['articles_provided'])}")
@@ -850,7 +950,7 @@ with tab_find:
                     st.markdown(tr("law_quotes"))
                     for c in f["law_citations"]:
                         a = lawindex.get(c["article"]) or {}
-                        st.markdown(f"> **Art. {c['article']}** — {a.get('theme') or ''} · *{a.get('titre') or ''}*  \n> {c['quote']}")
+                        st.markdown(f"> **Art. {c['article']}** : {a.get('theme') or ''} · *{a.get('titre') or ''}*  \n> {c['quote']}")
                 if f["sanctions"]:
                     st.caption(tr("sanctions", items=", ".join(f"art. {s}" for s in f["sanctions"])))
                 for w in f["verification_issues"]:
@@ -882,14 +982,14 @@ with tab_find:
                         decision=html.escape(str(h["decision"])),
                         reviewer=html.escape(str(h["reviewer"])),
                         at=html.escape(str(h["reviewed_at"])),
-                        comment=(" — " + html.escape(str(h["comment"]))) if h["comment"] else "",
+                        comment=(" : " + html.escape(str(h["comment"]))) if h["comment"] else "",
                     ))
                 if h["correction_decision"]:
                     st.caption(tr(
                         "correction_by",
                         decision=html.escape(str(h["correction_decision"])),
                         reviewer=html.escape(str(h["correction_reviewer"] or "")),
-                        comment=(" — " + html.escape(str(h["correction_comment"]))) if h["correction_comment"] else "",
+                        comment=(" : " + html.escape(str(h["correction_comment"]))) if h["correction_comment"] else "",
                     ))
                     if h["correction_decision"] == "modifie":
                         st.info(tr("correction_kept", text=h["correction_text"]))
@@ -916,9 +1016,9 @@ with tab_find:
                         if st.form_submit_button(tr("save")):
                             try:
                                 mp = {tr("accept"): "accepte", tr("modify"): "modifie", tr("reject"): "rejete", tr("approve"): "accepte"}
-                                if d1 != "—":
+                                if d1 != tr("dash"):
                                     workflow.review_finding(run, f["criterion_id"], reviewer, mp[d1], cm, new_status=ns, new_justification=nj)
-                                if d2 != "—":
+                                if d2 != tr("dash"):
                                     workflow.review_correction(run, f["criterion_id"], reviewer, mp[d2], ct, cc)
                                 st.rerun()
                             except workflow.WorkflowError as e:
@@ -1040,7 +1140,7 @@ with tab_law:
     arts = lawindex.search(query, None if theme == tr("all_themes") else theme)
     st.dataframe(pd.DataFrame([{tr("col_article"): a["numero"], tr("col_theme"): a["theme"], tr("col_title"): a["titre"]} for a in arts]), hide_index=True, width="stretch", height=240)
     if arts:
-        pick = st.selectbox(tr("show_article"), [a["numero"] for a in arts], format_func=lambda n: f"Art. {n} — {lawindex.get(n)['theme']}")
+        pick = st.selectbox(tr("show_article"), [a["numero"] for a in arts], format_func=lambda n: f"Art. {n} : {lawindex.get(n)['theme']}")
         a = lawindex.get(pick)
         st.markdown(tr("article_line", n=a["numero"], theme=a["theme"], title=a["titre"]))
         st.write(a["texte"])
